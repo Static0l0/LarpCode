@@ -22,8 +22,7 @@ import { rotateEgress } from "../larpcode-egress.js"
 // The current request's error still bubbles to the user — the AI SDK's
 // retry logic doesn't retry quota errors, and holding the response open past
 // Cloudflare's edge timeout breaks worse than letting the one request fail
-// cleanly. The rotation helper always leaves the selected tunnel connected, so
-// the retry lands on the new identity.
+// cleanly. WARP is released after the rotation.
 //
 // Toggles (persisted in larpcode-settings.json, environment wins):
 //   autoRotate=false  disable (default ON — LarpCode keeps the free route

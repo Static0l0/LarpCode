@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import type { Egress } from "@opencode/util/larpcode-settings"
 import { resolved } from "@opencode/util/larpcode-settings"
 import { installImpersonateFetchOverride, uninstallImpersonateFetchOverride } from "@opencode/util/larpcode-impersonate-fetch"
-import { ensureWarpConnected, rotateWarpEgress } from "@opencode/util/larpcode-warp"
+import { rotateWarpEgress } from "@opencode/util/larpcode-warp"
 import { ensureTor, probeExitIp, signalNewNym } from "./larpcode-tor.js"
 import {
   installGlobalFetchOverride,
@@ -15,11 +15,7 @@ import {
   uninstallGlobalFetchOverride,
 } from "./larpcode-socks-dispatcher.js"
 
-// One egress rotation entry point for both the automatic free-limit path and
-// the manual reset. The selected route is the persisted `egress` setting:
-//
-//   warp: Cloudflare WARP carries the whole system; rotate its registration
-//         and verify the tunnel is Connected afterwards.
+// WARP runs only during rotation. Tor uses a process-level router.
 //   tor:  only opencode.ai traffic is routed through the bundled Tor SOCKS
 //         proxy; rotate a circuit and verify the exit address. Every other
 //         app and every BYOK provider keeps the normal connection.
@@ -173,8 +169,7 @@ export async function rotateEgress(mode?: Egress): Promise<EgressOutcome> {
   }
 }
 
-// Ensure the configured route is actually carrying traffic. Called when the
-// sidecar starts, before any model request has a chance to miss the tunnel.
+// Configure routing without starting a system-wide VPN.
 export async function ensureEgress(log = diag): Promise<{ mode: Egress; ok: boolean; detail: string }> {
   const mode = resolved().egress
   if (mode === "tor") {
@@ -188,11 +183,5 @@ export async function ensureEgress(log = diag): Promise<{ mode: Egress; ok: bool
     return { mode, ok: routed.ok, detail: routed.ok ? "tor routing active" : (routed.reason ?? "tor routing failed") }
   }
   await setTorRouting(false)
-  const ensured = await ensureWarpConnected(log)
-  log(`[egress] warp ensure=${ensured.status}`)
-  return {
-    mode,
-    ok: ensured.status === "connected",
-    detail: ensured.status === "connected" ? "WARP connected" : ensured.status === "skipped" ? ensured.reason : ensured.reason,
-  }
+  return { mode, ok: true, detail: "WARP idle until rotation" }
 }

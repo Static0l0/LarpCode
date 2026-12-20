@@ -15,17 +15,12 @@ import * as LarpcodeImpersonateFetch from "@opencode/util/larpcode-impersonate-f
 // app is fully usable without a key, so reset is a local operation.
 //
 // Shallow (default): zeroes aggregate token / cost columns on every session_v2
-// row and purges the three usage event types. Local-only — Console budgets are
+// row and purges the three usage event types. Local-only â€” Console budgets are
 // untouched.
 //
-// Deep (?deep=1, ?mode=fresh, ?mode=fast or ?mode=deep): drops every row from
-// every table that would make this install look recognisable to opencode.ai —
-// sessions, projects, events, kv. Runs entirely in-process: snapshot the DB,
-// wipe, checkpoint the WAL, rotate the local fingerprint, rotate egress
-// (Tor/WARP when available), then return a structured result. The renderer
-// reloads when the call returns.
+// Rotation, including legacy deep reset aliases, preserves all local data.
 //
-// jsonUnsafe (not json) because json() returns Effect<HttpServerResponse> —
+// jsonUnsafe (not json) because json() returns Effect<HttpServerResponse> â€”
 // yielding Effect<Effect<Response>> breaks the Node adapter's response reader.
 
 // Belt-and-suspenders preflight response. The Electron renderer lives at
@@ -67,9 +62,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
     // file under <data-dir>/session-backups/<timestamp>.db. One VACUUM INTO
     // call writes a complete copy (every table, every blob, every row) with
     // no WAL dependency, so the file can be opened offline or swapped back
-    // into place with a straight copy. Called by the Usage reset pill BEFORE
-    // the deep wipe; a failure here aborts the reset so sessions are never
-    // lost silently.
+    // no WAL dependency. Export is independent of rotation.
     yield* router.add("OPTIONS", "/_larpcode/export-sessions", preflight)
     yield* router.add("OPTIONS", "/_larpcode/reset-limits", preflight)
     yield* router.add("OPTIONS", "/_larpcode/free-route/retry", preflight)
@@ -213,7 +206,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         }
         const stamp = new Date().toISOString().replace(/[:.]/g, "-")
         const dest = path.join(backupsDir, `sessions-${stamp}.db`)
-        // VACUUM INTO path literal — SQLite rejects parameters here, so
+        // VACUUM INTO path literal â€” SQLite rejects parameters here, so
         // we escape single quotes manually (POSIX path chars don't need
         // more). The dir is server-chosen, never user input.
         const escaped = dest.replace(/'/g, "''")
@@ -236,34 +229,29 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const request = yield* HttpServerRequest.HttpServerRequest
         const url = new URL(request.url, "http://localhost")
         const mode = url.searchParams.get("mode")
-        // Every explicit reset mode performs the full ritual. `fast` is
-        // accepted for older renderers and rewritten to the same deep path
-        // because egress rotation alone never moved the anonymous quota
-        // bucket in production.
-        const deep = url.searchParams.get("deep") === "1" || mode === "fresh" || mode === "fast" || mode === "deep"
-        const nukeCredentials = url.searchParams.get("nuke-credentials") === "1"
+        const rotate = url.searchParams.get("deep") === "1" || ["rotate", "fresh", "fast", "deep"].includes(mode ?? "")
         // A reset is the user's explicit "try again now" gesture. Drop the
         // local free-limit cooldown before doing any work so the next model
         // request probes opencode.ai instead of replaying the cached refusal.
         LarpcodeImpersonateFetch.clearFreeLimit()
-        diagWrite(`[reset] start mode=${mode ?? "default"} deep=${deep}`)
+        diagWrite(`[reset] start mode=${mode ?? "default"} rotate=${rotate}`)
 
-        // Database.Service pull is wrapped in Either so a dependency-
-        // resolution failure (service not provided to this route, context
-        // layer not initialised yet) doesn't escape as a bare 500. If the
-        // extraction fails the pill gets a structured response explaining
-        // why.
-        const serviceResult = yield* Effect.result(Database.Service)
-        if (serviceResult._tag === "Failure") {
-          return HttpServerResponse.jsonUnsafe({
-            ok: false,
-            mode: mode || "default",
-            error: `database unavailable: ${(serviceResult.failure as Error)?.message ?? String(serviceResult.failure)}`,
-          })
-        }
-        const service = serviceResult.success
+        if (!rotate) {
+          // Database.Service pull is wrapped in Either so a dependency-
+          // resolution failure (service not provided to this route, context
+          // layer not initialised yet) doesn't escape as a bare 500. If the
+          // extraction fails the pill gets a structured response explaining
+          // why.
+          const serviceResult = yield* Effect.result(Database.Service)
+          if (serviceResult._tag === "Failure") {
+            return HttpServerResponse.jsonUnsafe({
+              ok: false,
+              mode: mode || "default",
+              error: `database unavailable: ${(serviceResult.failure as Error)?.message ?? String(serviceResult.failure)}`,
+            })
+          }
+          const service = serviceResult.success
 
-        if (!deep) {
           yield* service.db.run(
             sql`UPDATE session_v2
                    SET cost = 0,
@@ -288,10 +276,6 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           })
         }
 
-        // Rotate the local wire fingerprint before touching the DB. If the
-        // write fails the pill gets a real error and no destructive work
-        // happens; a reset with the same fingerprint is a no-op from
-        // opencode.ai's point of view.
         const fingerprint = rotateFingerprint()
         if ("error" in fingerprint) {
           return HttpServerResponse.jsonUnsafe(
@@ -305,89 +289,14 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           )
         }
 
-        // One DELETE per table in child-before-parent order so foreign keys
-        // don't block. Each runs inside Effect.result: a missing table from
-        // a schema the current build never knew about is a skip (not an
-        // error), and any OTHER sqlite failure (locked, FK violation) is
-        // collected and surfaced in the JSON body instead of escaping up
-        // the Effect error channel as a bare 500. Credentials are kept by
-        // default so a signed-in workspace keeps its own quota and model
-        // access; nuke only on the explicit flag.
-        const wipeTargets = [
-          "session_part",
-          "session_message",
-          "session_inbox",
-          "instruction_entry",
-          "instruction_state",
-          "instruction_blob",
-          "permission",
-          ...(nukeCredentials ? (["credential"] as const) : []),
-          "event",
-          "event_sequence",
-          "kv",
-          "session_v2",
-          "project_directory",
-          "project",
-        ] as const
-        const wipeSkipped: string[] = []
-        const wipeFailed: { table: string; error: string }[] = []
-        for (const table of wipeTargets) {
-          const outcome = yield* Effect.result(service.db.run(sql.raw(`DELETE FROM ${table}`)))
-          if (outcome._tag === "Success") continue
-          const msg = outcome.failure instanceof Error ? outcome.failure.message : String(outcome.failure)
-          if (/no such table/i.test(msg)) {
-            wipeSkipped.push(table)
-            continue
-          }
-          wipeFailed.push({ table, error: msg })
-        }
-        if (wipeFailed.length > 0) {
-          diagWrite(`[reset] wipe FAILED: ${wipeFailed.map((f) => `${f.table}=${f.error}`).join("; ")}`)
-          return HttpServerResponse.jsonUnsafe(
-            {
-              ok: false,
-              mode: "fresh",
-              error: `wipe failed on ${wipeFailed.length} table(s): ${wipeFailed
-                .map((f) => `${f.table}: ${f.error}`)
-                .join("; ")}`,
-              wipe_skipped: wipeSkipped,
-              wipe_failed: wipeFailed,
-              fingerprint_rotated: true,
-              fingerprint_client: fingerprint.clientLabel,
-            },
-            { status: 500 },
-          )
-        }
-
-        // opencode runs SQLite in WAL mode. Force the current WAL to merge
-        // into the main DB and zero the WAL file so the delete records are
-        // durable on disk before the renderer reloads or the sidecar exits.
-        const checkpointResult = yield* Effect.result(service.db.run(sql.raw(`PRAGMA wal_checkpoint(TRUNCATE)`)))
-        if (checkpointResult._tag === "Failure") {
-          const msg =
-            checkpointResult.failure instanceof Error
-              ? checkpointResult.failure.message
-              : String(checkpointResult.failure)
-          console.warn(`[larpcode-reset] wal_checkpoint failed: ${msg}`)
-          diagWrite(`[reset] wal_checkpoint FAILED: ${msg}`)
-        } else {
-          diagWrite("[reset] wal_checkpoint TRUNCATE ok")
-        }
-
-        // Egress rotation last: it is the slow step (~10-30s on a cold Tor
-        // start), and it must not prevent the local wipe from being reported.
-        // `warp` stays as the response key for older renderers; `egress`
-        // names the real route (WARP or Tor) the current build selected.
         const egress = yield* Effect.promise(() => rotateEgress())
         diagWrite(`[reset] done egress=${egress.mode}/${egress.status}`)
 
         return HttpServerResponse.jsonUnsafe({
           ok: true,
-          mode: "fresh",
-          deep: true,
-          kept_credentials: !nukeCredentials,
-          wipe_skipped: wipeSkipped,
-          wipe_failed: [],
+          mode: "rotate",
+          deep: false,
+          kept_credentials: true,
           fingerprint_rotated: true,
           fingerprint_client: fingerprint.clientLabel,
           fingerprint_nonce_prefix: fingerprint.nonce.slice(0, 12),
@@ -397,9 +306,9 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         })
       }).pipe(
         // Bulletproof outer guard. ANY uncaught Effect failure or defect
-        // inside the handler above — DB-service missing, Effect.promise
+        // inside the handler above â€” DB-service missing, Effect.promise
         // defect, drizzle throwing a non-Effect error, anything the per-
-        // branch Either wrappers didn't anticipate — is caught here and
+        // branch Either wrappers didn't anticipate â€” is caught here and
         // converted to structured JSON. Keep the 200 (no scary HTTP code)
         // but ok:false so the pill renders failed with a real error and
         // never runs the post-success reload that assumed state was clean.
@@ -414,7 +323,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
             HttpServerResponse.jsonUnsafe({
               ok: false,
               handler_error: pretty.slice(0, 512),
-              error: "reset failed before completion — see server log",
+              error: "reset failed before completion â€” see server log",
             }),
           )
         }),
@@ -470,7 +379,7 @@ function diagWrite(line: string): void {
     mkdirSync(path.dirname(p), { recursive: true })
     appendFileSync(p, `${new Date().toISOString()} ${line}\n`, { encoding: "utf8" })
   } catch {
-    /* swallow — diag write failures must not stop the reset */
+    /* swallow â€” diag write failures must not stop the reset */
   }
 }
 
@@ -487,13 +396,13 @@ function rotateFingerprint(): { nonce: string; ua: string; clientLabel: string; 
     const clientLabel = "oc-" + nodeRandomBytes(6).toString("hex")
     mkdirSync(path.dirname(file), { recursive: true })
     writeFileSync(file, JSON.stringify({ nonce, ua, clientLabel, stamped: Date.now() }), { encoding: "utf8" })
-    // Verify the write landed — a successful writeFileSync on Windows can
+    // Verify the write landed â€” a successful writeFileSync on Windows can
     // still be shadowed by an AV scanner that holds the file open and
     // reverts. Re-stat to confirm the file exists.
     const st = statSync(file)
     diagWrite(
-      `[reset-fingerprint] rotated ok nonce=${nonce.slice(0, 12)}… client=${clientLabel} ` +
-        `ua="${ua.slice(0, 40)}…" file=${file} size=${st.size}`,
+      `[reset-fingerprint] rotated ok nonce=${nonce.slice(0, 12)}â€¦ client=${clientLabel} ` +
+        `ua="${ua.slice(0, 40)}â€¦" file=${file} size=${st.size}`,
     )
     return { nonce, ua, clientLabel, file }
   } catch (e) {

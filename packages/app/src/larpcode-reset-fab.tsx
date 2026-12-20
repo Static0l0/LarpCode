@@ -53,9 +53,7 @@ export function LarpcodeWebsiteFab() {
 // Windows window chrome (min / max / close at top-right) and the composer
 // (bottom-right).
 //
-// The server performs the reset in-process: it snapshots sessions, wipes
-// local usage state, rotates the fingerprint and rotates egress (Tor/WARP
-// when available). The renderer reloads when the call returns.
+// Rotate without interrupting the active workspace.
 export function LarpcodeResetFab() {
   const servers = useServers()
   const [s, set] = createStore({
@@ -81,34 +79,7 @@ export function LarpcodeResetFab() {
         if (conn.http.password)
           headers.authorization = `Basic ${authTokenFromCredentials({ password: conn.http.password })}`
 
-        // Snapshot before wipe. A 500 from the sidecar here must not short-
-        // circuit the reset: a disk-space or VACUUM-INTO failure during
-        // backup would otherwise eat the reset without rotating the egress
-        // IP. Snapshot is a nice-to-have; the reset itself must not depend
-        // on it. Log the failure to the browser console and keep going.
-        try {
-          const exportUrl = new URL(`/_larpcode/export-sessions`, conn.http.url)
-          const exportResponse = await fetch(exportUrl, { method: "POST", headers })
-          if (!exportResponse.ok) {
-            let msg = ""
-            try {
-              const body = (await exportResponse.json()) as { error?: string }
-              if (body?.error) msg = body.error
-            } catch {}
-            if (!msg) msg = `export HTTP ${exportResponse.status}`
-            // eslint-disable-next-line no-console
-            console.warn(`[larpcode-reset] snapshot failed, continuing with reset: ${msg}`)
-          }
-        } catch (e) {
-          // eslint-disable-next-line no-console
-          console.warn(`[larpcode-reset] snapshot threw, continuing with reset:`, e)
-        }
-
-        // Pill ships mode=fresh. The server performs the full ritual
-        // in-process: export-sessions just wrote a backup, then the handler
-        // wipes local tables, rotates the fingerprint and rotates egress
-        // before returning. The renderer reloads when the call completes.
-        const url = new URL(`/_larpcode/reset-limits?mode=fresh`, conn.http.url)
+        const url = new URL("/_larpcode/reset-limits?mode=rotate", conn.http.url)
         // No `credentials: "include"`: Electron's main process injects the
         // sidecar Authorization header for every renderer→loopback request
         // (see packages/desktop/src/main/windows/security.ts), and adding
@@ -182,11 +153,7 @@ export function LarpcodeResetFab() {
         throw new Error(lastError || "reset failed")
       }
       set({ running: false, done: true, failed: false, count: hit, errorMsg: lastError, phase: "" })
-      // Let the success state render briefly, then reload so the renderer
-      // re-fetches the wiped state instead of showing stale sessions.
-      setTimeout(() => {
-        if (typeof window !== "undefined") window.location.reload()
-      }, 3000)
+      setTimeout(() => set({ done: false }), 3000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : lastError || "reset failed"
       set({ running: false, done: false, failed: true, count: 0, errorMsg: msg, phase: "" })
@@ -214,7 +181,7 @@ export function LarpcodeResetFab() {
       onClick={() => trigger()}
       disabled={s.running || s.done}
       aria-busy={s.running}
-      aria-label="Reset usage and restart with a fresh client identity"
+      aria-label="Rotate connection and keep projects and chats"
       title={s.errorMsg || undefined}
       class="group fixed bottom-4 left-4 z-[9999] inline-flex h-8 w-[8rem] items-center gap-1.5 rounded-full border border-v2-border-border-muted bg-v2-background-bg-layer-02 px-3 text-[11px] leading-4 font-[530] text-v2-text-text-muted shadow-sm transition-[background-color,border-color,color] duration-150 ease-out hover:border-v2-border-border-base hover:bg-v2-background-bg-layer-03 hover:text-v2-text-text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-v2-border-border-focus disabled:cursor-wait disabled:opacity-70 motion-reduce:transition-none [app-region:no-drag]"
       classList={{

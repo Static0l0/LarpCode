@@ -456,10 +456,7 @@ function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
       // endpoint to call.
       const conn = server.conn
       if (!("http" in conn) || !conn.http?.url) return
-      // mode=fresh runs the full reset in-process: snapshot, local table
-      // wipe, fingerprint rotation and egress rotation. Without the mode
-      // param the handler only zeroes DB counters locally.
-      const url = new URL("/_larpcode/reset-limits?mode=fresh", conn.http.url)
+      const url = new URL("/_larpcode/reset-limits?mode=rotate", conn.http.url)
       const headers: Record<string, string> = { "content-type": "application/json" }
       if (conn.http.password)
         headers.authorization = `Basic ${authTokenFromCredentials({ password: conn.http.password })}`
@@ -479,12 +476,7 @@ function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
         throw new Error(msg)
       }
       setResetState({ running: false, done: true, failed: false })
-      // The launcher tears this process down within a second or two; the
-      // reload is a safety net if the spawn fails silently so the renderer
-      // still re-fetches the zeroed state instead of sitting on stale data.
-      setTimeout(() => {
-        if (typeof window !== "undefined") window.location.reload()
-      }, 1500)
+      setTimeout(() => setResetState({ done: false }), 1500)
     } catch {
       setResetState({ running: false, done: false, failed: true })
       // Clear the "failed" state after a short dwell so the Reset limits

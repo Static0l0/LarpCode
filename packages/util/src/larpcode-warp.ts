@@ -7,12 +7,7 @@ import { findWarp } from "./larpcode-dependencies.js"
 // Cloudflare WARP control used by both the automatic free-limit rotation and
 // the manual Reset action.
 //
-// The previous automatic path deleted the registration and created a new one
-// without ever reconnecting. WARP therefore stayed down, every request left on
-// the raw ISP address, and the rotation looked like it did nothing. This module
-// treats "connected" as the contract: every path either leaves WARP connected
-// or reports the exact step that failed.
-//
+// Restore the original connection state after the probe, including on failure.
 // The sequence is deliberately ordered:
 //   1. make sure WARP is connected before measuring the "before" address;
 //   2. disconnect fully and wait for the daemon to report it;
@@ -80,7 +75,7 @@ function clean(value: string): string {
 
 function oneLine(value: string): string {
   const text = clean(value).replace(/\r?\n/g, " | ")
-  return text.length > 240 ? `${text.slice(0, 240)}…` : text
+  return text.length > 240 ? `${text.slice(0, 240)}â€¦` : text
 }
 
 function runWarp(warp: string, args: string[], timeoutMs = COMMAND_TIMEOUT_MS): Promise<CommandResult> {
@@ -209,40 +204,15 @@ async function ensureConnected(
   return status
 }
 
-export type WarpEnsureOutcome =
-  | { status: "connected"; wasConnected: boolean; raw: string }
-  | { status: "failed"; reason: string; raw: string }
-  | { status: "skipped"; reason: string }
+let pending: Promise<WarpCycleOutcome> | undefined
 
-// Idempotent "make sure WARP is actually carrying traffic" used at sidecar
-// startup and before a rotation. It never deletes the registration.
-export async function ensureWarpConnected(log = defaultLog): Promise<WarpEnsureOutcome> {
-  const warp = findWarp()
-  if (!warp) {
-    log("[warp] ensure skipped: warp-cli not installed")
-    return { status: "skipped", reason: "warp-cli not installed" }
-  }
-  const steps: string[] = []
-  try {
-    const before = await readStatus(warp)
-    const status = await ensureConnected(warp, log, steps, CONNECT_TIMEOUT_MS)
-    if (status.state === "connected") {
-      log(`[warp] ensure connected was=${before.state}`)
-      return { status: "connected", wasConnected: before.state === "connected", raw: status.raw }
-    }
-    log(`[warp] ensure failed was=${before.state} now=${status.state}`)
-    return { status: "failed", reason: `WARP status is ${status.state}`, raw: status.raw }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    log(`[warp] ensure threw: ${message}`)
-    return { status: "failed", reason: message, raw: steps.join(" | ") }
-  }
+export function rotateWarpEgress(options: WarpRotationOptions = {}): Promise<WarpCycleOutcome> {
+  return (pending ??= rotateOnce(options).finally(() => {
+    pending = undefined
+  }))
 }
 
-// Rotate the WARP identity and leave the tunnel connected. Returns a structured
-// outcome instead of throwing so callers can report it without failing the
-// surrounding request or reset.
-export async function rotateWarpEgress(options: WarpRotationOptions = {}): Promise<WarpCycleOutcome> {
+async function rotateOnce(options: WarpRotationOptions): Promise<WarpCycleOutcome> {
   const warp = findWarp()
   const log = options.log ?? defaultLog
   if (!warp) {
@@ -261,6 +231,10 @@ export async function rotateWarpEgress(options: WarpRotationOptions = {}): Promi
   let ipBefore: string | null = null
   let lastStep = "prepare"
 
+  const before = await readStatus(warp)
+  if (before.state !== "connected" && before.state !== "disconnected") {
+    return { status: "failed", step: "status", error: "WARP state is uncertain", steps }
+  }
   try {
     // Measure only after WARP is up. If it was disconnected, the "before"
     // address would be the raw ISP address and a successful WARP connect would
@@ -350,9 +324,6 @@ export async function rotateWarpEgress(options: WarpRotationOptions = {}): Promi
     }
 
     if (up.state !== "connected") {
-      // Never return with WARP down. Leave the daemon trying even when the
-      // rotation is reported as failed.
-      await runWarp(warp, ["connect"], 10_000)
       return {
         status: "failed",
         step: "connect",
@@ -379,15 +350,16 @@ export async function rotateWarpEgress(options: WarpRotationOptions = {}): Promi
     }
     return { status: "rotated", ip_before: ipBefore, ip_after: ipAfter, steps }
   } catch (error) {
-    // A thrown step (spawn failure, timeout, unexpected output) must not leave
-    // the machine unprotected. Try one last connect before reporting.
     const message = error instanceof Error ? error.message : String(error)
-    step(`exception step=${lastStep} error=${message}`)
-    try {
-      await runWarp(warp, ["connect"], 10_000)
-    } catch {
-      /* best effort */
-    }
     return { status: "failed", step: lastStep, error: message, ip_before: ipBefore, steps }
+  } finally {
+    const current = await readStatus(warp)
+    if (before.state === "disconnected" || current.state !== before.state) {
+      await runWarp(warp, [before.state === "connected" ? "connect" : "disconnect"], 15_000)
+      const restored = await waitForState(warp, before.state, 15_000)
+      if (restored.state !== before.state) {
+        return { status: "failed", step: "restore", error: `Could not restore WARP to ${before.state}`, steps }
+      }
+    }
   }
 }

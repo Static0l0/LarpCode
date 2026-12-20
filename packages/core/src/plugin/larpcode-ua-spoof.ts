@@ -19,11 +19,7 @@ import { ensureEgress } from "../larpcode-egress.js"
 // `x-opencode-client: cli`, and `App.useragent` advertising a compatible
 // OpenCode version). This plugin deliberately leaves those values alone.
 //
-// It also starts the configured egress guard: WARP is connected before the
-// first model request when possible, and Tor routing is installed when the
-// user selected Tor. The ensure is fire-and-forget so a slow tunnel never
-// blocks the UI from opening; the request path and auto-rotate still enforce
-// the route if the first startup attempt is still in flight.
+// Configure Tor when selected. Leave WARP untouched at startup.
 export const Plugin = define({
   id: "larpcode.spoof.user-agent",
   effect: Effect.fn("LarpcodeUASpoofPlugin")(function* () {
