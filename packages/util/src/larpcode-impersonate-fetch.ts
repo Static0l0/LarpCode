@@ -33,7 +33,7 @@ import { writeFile, unlink } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { homedir, tmpdir } from "node:os"
 import { delimiter as pathDelimiter, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
-import { warpRequest } from "./larpcode-warp.js"
+import { warpRequest, withReadyDns } from "./larpcode-warp.js"
 import * as LarpcodeSettings from "./larpcode-settings.js"
 
 // The fetch underneath our override. Captured when the override installs, not
@@ -1356,7 +1356,13 @@ export function installImpersonateFetchOverride(): { installed: boolean; reason?
       /[/:](?:completions|responses|messages|generateContent|streamGenerateContent)\/?$/.test(target.pathname) &&
       LarpcodeSettings.resolved().egress === "warp"
     ) {
-      return warpRequest(() => nativeFetch(input, init), init?.signal ?? request?.signal)
+      const signal = init?.signal ?? request?.signal
+      const replayable = !request && typeof init?.body === "string" && (!init.redirect || init.redirect === "error")
+      const options = replayable ? { ...init, redirect: "error" as const } : init
+      return warpRequest(
+        () => withReadyDns(target.hostname, () => nativeFetch(input, options), replayable, signal),
+        signal,
+      )
     }
     try {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { streamWithTunnel, tunnelPool } from "../src/larpcode-warp.js"
+import { streamWithTunnel, tunnelPool, withReadyDns } from "../src/larpcode-warp.js"
 
 function fixture() {
   const events: string[] = []
@@ -65,4 +65,33 @@ test("connection failure prevents sending and a subsequent request can retry", a
   expect(sent).toBe(0)
   await streamWithTunnel(lease, send)
   expect(sent).toBe(1)
+})
+
+test("a resolver error retries inside a single tunnel and preserves HTTP refusals", async () => {
+  const { events, lease } = fixture()
+  let attempts = 0
+  const send = async () => {
+    if (!attempts++) throw Object.assign(new Error("getaddrinfo ENOTFOUND localhost"), { code: "ENOTFOUND" })
+    return new Response("limit", { status: 429 })
+  }
+  const response = await streamWithTunnel(lease, () => withReadyDns("localhost", send, true))
+  expect(attempts).toBe(2)
+  expect(response.status).toBe(429)
+  expect(events).toEqual(["connect", "disconnect"])
+})
+
+test("never replay consumed requests, other hosts or post-connect failures", async () => {
+  for (const [code, hostname, replayable] of [
+    ["ENOTFOUND", "localhost", false],
+    ["ENOTFOUND", "other.invalid", true],
+    ["ECONNRESET", "localhost", true],
+  ] as const) {
+    let attempts = 0
+    const send = async () => {
+      attempts++
+      throw Object.assign(new Error(code), { code, hostname })
+    }
+    await expect(withReadyDns("localhost", send, replayable)).rejects.toThrow(code)
+    expect(attempts).toBe(1)
+  }
 })

@@ -1,3 +1,5 @@
+import { lookup } from "node:dns/promises"
+import { setTimeout as delay } from "node:timers/promises"
 import { execFile } from "node:child_process"
 import { appendFileSync, mkdirSync } from "node:fs"
 import { homedir } from "node:os"
@@ -236,6 +238,37 @@ export async function streamWithTunnel(
   } catch (error) {
     await release()
     throw error
+  }
+}
+
+// Windows can still be switching DNS servers after WARP reports Connected.
+// Only retry resolver failures for the original host, never HTTP or stream errors.
+export async function withReadyDns(
+  host: string,
+  send: () => Promise<Response>,
+  replayable: boolean,
+  signal?: AbortSignal,
+) {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    let sending = false
+    try {
+      await lookup(host)
+      signal?.throwIfAborted()
+      sending = true
+      return await send()
+    } catch (error) {
+      const e = error as NodeJS.ErrnoException & { hostname?: string; cause?: NodeJS.ErrnoException & { hostname?: string } }
+      const reason = e?.cause ?? e
+      if (
+        attempt >= 2 ||
+        (sending && !replayable) ||
+        !["ENOTFOUND", "EAI_AGAIN"].includes(reason?.code ?? "") ||
+        (reason.hostname ? reason.hostname !== host : reason.message !== "getaddrinfo " + reason.code + " " + host)
+      ) throw error
+      defaultLog("[warp] DNS unavailable for " + host + ", retrying inside tunnel")
+      await delay(500 * (attempt + 1), undefined, { signal })
+    }
   }
 }
 
