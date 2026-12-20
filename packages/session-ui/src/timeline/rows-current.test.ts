@@ -1610,7 +1610,7 @@ describe("current session timeline rows", () => {
     )
   })
 
-  test("suppresses the rerouted free limit and still marks Go and quota failures", () => {
+  test("shows terminal free, Go and quota failures and omits invalid reset dates", () => {
     const error = { type: "provider.free-limit", message: "Free usage limit reached.", retryAfterMs: 60_000 }
     const user = { id: "msg_user", type: "user", text: "prompt", time: { created: 1 } } satisfies SessionMessageInfo
 
@@ -1648,11 +1648,13 @@ describe("current session timeline rows", () => {
     const errors = (messages: SessionMessageInfo[]) =>
       Timeline.constructSessionMessageRows(messages, true, { type: "idle" }).rows.filter((row) => row._tag === "Error")
 
-    expect(errors(step)).toEqual([])
-    expect(errors(idle)).toEqual([])
+    const free = { userMessageID: "msg_user", text: error.message, kind: "free-limit" as const }
+    expect(errors(step)).toEqual([new TimelineRow.Error({ ...free, resetAt: 61_000 })])
+    expect(errors(idle)).toEqual([new TimelineRow.Error({ ...free, resetAt: 62_000 })])
     expect(
       errors([user, { ...assistant, error: { ...error, retryAfterMs: 9_000_000_000_000_000 } }]),
-    ).toEqual([])
+    ).toEqual([new TimelineRow.Error(free)])
+    expect(errors([user, assistant, { ...assistant, id: "msg_recovered", finish: "stop", error: undefined }])).toEqual([])
     expect(errors(go).at(-1)).toEqual(
       new TimelineRow.Error({
         userMessageID: "msg_user",

@@ -598,7 +598,7 @@ export namespace Timeline {
           }),
         )
 
-      if (view.error && !reroutedFreeLimit(view.error))
+      if (view.error)
         rows.push(new TimelineRow.Error({ userMessageID: turnID, ...view.error }))
     }
 
@@ -613,7 +613,7 @@ export namespace Timeline {
           appendAssistantSegment(assistantSegment)
           assistantSegment = []
 
-          if (entry === lastStep && view.error && !reroutedFreeLimit(view.error))
+          if (entry === lastStep && view.error)
             rows.push(new TimelineRow.Error({ userMessageID: turnID, ...view.error }))
 
           return
@@ -752,13 +752,6 @@ function errorInfo(message: Parameters<typeof usageLimit>[0]): TurnErrorInfo {
     ...usageLimit(message),
     ...budgetLimit(message),
   }
-}
-
-// LarpCode reroutes an opencode.ai free-limit 429 through the provider fallback, so a stored
-// `provider.free-limit` step is a historical attempt that no longer blocks. Rendering it keeps
-// telling the user they are out of messages after the fallback has already answered.
-function reroutedFreeLimit(error: TurnErrorInfo) {
-  return error.kind === "free-limit"
 }
 
 function isFailedIdle(message: SessionMessageInfo): message is FailedIdle {
