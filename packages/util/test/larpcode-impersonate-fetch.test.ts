@@ -264,6 +264,9 @@ describe("native free-limit fallback", () => {
     const fallbackUrl = "https://fallback.test/openai"
     const calls: string[] = []
     const primary = "https://opencode.ai/inference/openai/v1/chat/completions"
+    const previousEgress = process.env.LARPCODE_EGRESS
+    // Exercise the fallback transport without touching a system VPN.
+    process.env.LARPCODE_EGRESS = "tor"
     const realFetch = globalThis.fetch
     const fallbacks: { provider: string; at: number }[] = []
     const unsubscribe = onFallbackUsed((fallback) => fallbacks.push(fallback))
@@ -318,6 +321,8 @@ describe("native free-limit fallback", () => {
       expect(freeRouteStatus().cooling).toBe(false)
     } finally {
       unsubscribe()
+      if (previousEgress === undefined) delete process.env.LARPCODE_EGRESS
+      else process.env.LARPCODE_EGRESS = previousEgress
       globalThis.fetch = realFetch
       delete (globalThis as { __larpcodeImpersonateInstalled?: boolean }).__larpcodeImpersonateInstalled
       delete process.env.LARPCODE_CURL_IMPERSONATE

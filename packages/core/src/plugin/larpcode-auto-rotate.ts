@@ -96,7 +96,7 @@ export const Plugin = define({
         if (!QUOTA_BODY.test(body)) return
 
         const settings = LarpcodeSettings.resolved()
-        if (!settings.autoRotate) return
+        if (!settings.autoRotate || settings.egress === "warp") return
         if (!allowRotation(settings.autoRotateMaxPerHour)) return
 
         // Fire-and-forget. The current request's quota error still reaches

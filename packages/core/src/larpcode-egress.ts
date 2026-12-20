@@ -15,7 +15,7 @@ import {
   uninstallGlobalFetchOverride,
 } from "./larpcode-socks-dispatcher.js"
 
-// WARP runs only during rotation. Tor uses a process-level router.
+// WARP runs during requests and manual connection checks. Tor uses a process-level router.
 //   tor:  only opencode.ai traffic is routed through the bundled Tor SOCKS
 //         proxy; rotate a circuit and verify the exit address. Every other
 //         app and every BYOK provider keeps the normal connection.
@@ -183,5 +183,5 @@ export async function ensureEgress(log = diag): Promise<{ mode: Egress; ok: bool
     return { mode, ok: routed.ok, detail: routed.ok ? "tor routing active" : (routed.reason ?? "tor routing failed") }
   }
   await setTorRouting(false)
-  return { mode, ok: true, detail: "WARP idle until rotation" }
+  return { mode, ok: true, detail: "WARP on demand" }
 }
